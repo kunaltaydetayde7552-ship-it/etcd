@@ -19,7 +19,71 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc/metadata"
 )
+
+func TestPipeStream_SetTrailerDelivered(t *testing.T) {
+	cs := newPipeStream(context.Background(), func(ss chanServerStream) error {
+		ss.SetTrailer(metadata.Pairs("first", "value1"))
+		return nil
+	})
+
+	got := cs.Trailer()
+	if want := []string{"value1"}; !equalStrings(got.Get("first"), want) {
+		t.Fatalf("Trailer().Get(%q) = %v, want %v", "first", got.Get("first"), want)
+	}
+}
+
+func TestPipeStream_SetTrailerMergesRepeatedCalls(t *testing.T) {
+	cs := newPipeStream(context.Background(), func(ss chanServerStream) error {
+		ss.SetTrailer(metadata.Pairs("first", "value1"))
+		ss.SetTrailer(metadata.Pairs("second", "value2"))
+		ss.SetTrailer(metadata.Pairs("first", "value3"))
+		return nil
+	})
+
+	got := cs.Trailer()
+	if want := []string{"value1", "value3"}; !equalStrings(got.Get("first"), want) {
+		t.Fatalf("Trailer().Get(%q) = %v, want %v", "first", got.Get("first"), want)
+	}
+	if want := []string{"value2"}; !equalStrings(got.Get("second"), want) {
+		t.Fatalf("Trailer().Get(%q) = %v, want %v", "second", got.Get("second"), want)
+	}
+}
+
+func TestPipeStream_SetTrailerAfterContextCancellationDoesNotBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	_ = newPipeStream(ctx, func(ss chanServerStream) error {
+		ss.SetTrailer(metadata.Pairs("first", "value1"))
+		cancel()
+		ss.SetTrailer(metadata.Pairs("second", "value2"))
+		close(done)
+		return nil
+	})
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("SetTrailer blocked after context cancellation")
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // TestPipeStream_HandlerSuccessReturnsEOF verifies that when a server-streaming
 // handler completes successfully (returns nil), the client receives io.EOF from

@@ -31,7 +31,8 @@ type chanServerStream struct {
 	trailerc chan<- metadata.MD
 	grpc.Stream
 
-	headers []metadata.MD
+	headers  []metadata.MD
+	trailers metadata.MD
 }
 
 func (ss *chanServerStream) SendHeader(md metadata.MD) error {
@@ -61,7 +62,9 @@ func (ss *chanServerStream) SetHeader(md metadata.MD) error {
 }
 
 func (ss *chanServerStream) SetTrailer(md metadata.MD) {
-	ss.trailerc <- md
+	for key, values := range md {
+		ss.trailers[key] = append(ss.trailers[key], values...)
+	}
 }
 
 // chanClientStream implements grpc.ClientStream with a chanStream
@@ -81,11 +84,23 @@ func (cs *chanClientStream) Header() (metadata.MD, error) {
 }
 
 func (cs *chanClientStream) Trailer() metadata.MD {
+	// Prefer a trailer that was delivered before the stream completed over the
+	// cancellation that follows normal handler completion.
+	select {
+	case md := <-cs.trailerc:
+		return md
+	default:
+	}
 	select {
 	case md := <-cs.trailerc:
 		return md
 	case <-cs.Context().Done():
-		return nil
+		select {
+		case md := <-cs.trailerc:
+			return md
+		default:
+			return nil
+		}
 	}
 }
 
@@ -151,10 +166,17 @@ func newPipeStream(ctx context.Context, ssHandler func(chanServerStream) error) 
 
 	sctx, scancel := context.WithCancel(ctx)
 	srv := &chanStream{recvc: ch2, sendc: ch1, ctx: sctx, cancel: scancel}
-	ss := chanServerStream{headerc, trailerc, srv, nil}
+	ss := chanServerStream{headerc: headerc, trailerc: trailerc, Stream: srv, trailers: metadata.MD{}}
 
 	go func() {
 		err := ssHandler(ss)
+		if len(ss.trailers) > 0 {
+			select {
+			case ss.trailerc <- ss.trailers:
+			case <-sctx.Done():
+			case <-cctx.Done():
+			}
+		}
 		if err == nil {
 			// nil means the handler completed successfully;
 			// the gRPC ClientStream contract requires io.EOF:
